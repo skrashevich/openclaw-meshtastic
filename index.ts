@@ -1,9 +1,10 @@
 import { defineBundledChannelEntry } from "openclaw/plugin-sdk/channel-entry-contract";
+import { registerWeakDmCommands } from "./src/weak-dm-commands.js";
 
 export default defineBundledChannelEntry({
   id: "meshtastic",
   name: "Meshtastic",
-  description: "Meshtastic mesh channel plugin via HTTP transport",
+  description: "Meshtastic mesh channel plugin (TCP, HTTP or serial)",
   importMetaUrl: import.meta.url,
   plugin: {
     specifier: "./channel-plugin-api.js",
@@ -12,5 +13,8 @@ export default defineBundledChannelEntry({
   runtime: {
     specifier: "./runtime-api.js",
     exportName: "setMeshtasticRuntime",
+  },
+  registerFull(api) {
+    registerWeakDmCommands(api);
   },
 });

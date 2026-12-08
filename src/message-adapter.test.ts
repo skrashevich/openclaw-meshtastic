@@ -1,7 +1,7 @@
 import {
   createMessageReceiptFromOutboundResults,
   verifyChannelMessageAdapterCapabilityProofs,
-} from "openclaw/plugin-sdk/channel-message";
+} from "openclaw/plugin-sdk/channel-outbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { describe, expect, it, vi } from "vitest";
 import { meshtasticMessageAdapter } from "./message-adapter.js";
@@ -41,12 +41,14 @@ describe("meshtastic message adapter", () => {
             cfg,
             to: "!00000001",
             text: "hello mesh",
-          });
+            sessionKey: "agent:main:producing",
+          } as never);
           expect(sendMessageMeshtasticMock).toHaveBeenCalledWith(
             "!00000001",
             "hello mesh",
             expect.objectContaining({
               cfg,
+              sessionKey: "agent:main:producing",
             }),
           );
           expect(result?.receipt.platformMessageIds).toEqual(["99"]);

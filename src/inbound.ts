@@ -1,16 +1,36 @@
-import { logInboundDrop } from "openclaw/plugin-sdk/channel-inbound";
+import { packetsThatFit } from "./airtime.js";
+import { effectiveSendRateLimitConfig, fullPacketMs, resolveAccountAirtime } from "./airtime-limits.js";
+import { resolveSessionSendRateLimitConfig } from "./session-rate-limit.js";
+import { chargeInboundTurn, resolveTurnBudget, type AirtimeTurnLimits } from "./turn-budget.js";
+import {
+  createChannelInboundEnvelopeBuilderAsync,
+  logInboundDrop,
+  resolveInboundSessionEnvelopeContextAsync,
+} from "openclaw/plugin-sdk/channel-inbound";
 import {
   channelIngressRoutes,
   createChannelIngressResolver,
   defineStableChannelIngressIdentity,
 } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { createChannelPairingController } from "openclaw/plugin-sdk/channel-pairing";
+import {
+  DEFAULT_DURABILITY_CONFIG,
+  meshtasticDedupeKey,
+  type DurabilityStore,
+} from "./durability.js";
+import {
+  checkDmReplay,
+  logDmReplayDrop,
+  parseDmPacketId,
+  recordDmAdmitted,
+} from "./dm-replay.js";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "openclaw/plugin-sdk/inbound-envelope";
 import {
   deliverFormattedTextWithAttachments,
   type OutboundReplyPayload,
 } from "openclaw/plugin-sdk/reply-payload";
+import { resolveAgentRoute } from "openclaw/plugin-sdk/routing";
+import { enqueueSystemEvent } from "openclaw/plugin-sdk/system-event-runtime";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime";
 import {
   GROUP_POLICY_BLOCKED_LABEL,
@@ -25,9 +45,30 @@ import {
   formatMeshtasticNodeId,
   normalizeMeshtasticAllowEntry,
 } from "./normalize.js";
-import { resolveMeshtasticGroupMatch, resolveMeshtasticRequireMention } from "./policy.js";
+import {
+  hasMeshtasticGroupToolPolicy,
+  resolveMeshtasticEffectiveGroupMatch,
+  resolveMeshtasticRequireMention,
+} from "./policy.js";
+import {
+  consumePairingReplyBudget,
+  evaluateIdentityGate,
+  logIdentityGateDrop,
+} from "./identity-gate.js";
+import {
+  formatWeakDmAlert,
+  holdWeakDm,
+  isWeakDmGrade,
+  resolveWeakDmHoldMode,
+  resolveWeakDmHoldTtlMs,
+} from "./weak-dm-hold.js";
+import { notifyOwnerInMainSession } from "./weak-dm-notify.js";
 import { getMeshtasticRuntime } from "./runtime.js";
 import { sendMessageMeshtastic } from "./send.js";
+import { resolveChunkLimitBytes } from "./chunk-limit.js";
+import { resolveMeshtasticDisableBlockStreaming } from "./block-streaming.js";
+import { formatReactionNote, isOwnSentPacket } from "./tapback.js";
+import { revalidateSignedIdentity } from "./node-book.js";
 import type { CoreConfig, MeshtasticInboundMessage } from "./types.js";
 
 const CHANNEL_ID = "meshtastic" as const;
@@ -90,23 +131,70 @@ function routeDescriptorsForMeshtasticGroup(params: {
   );
 }
 
+async function holdAndNotify(params: {
+  message: MeshtasticInboundMessage;
+  account: ResolvedMeshtasticAccount;
+  runtime: RuntimeEnv;
+  grade: string;
+  core: { system?: unknown };
+}): Promise<void> {
+  const { message, account, runtime } = params;
+  try {
+    const result = holdWeakDm({
+      accountId: account.accountId,
+      message,
+      grade: params.grade,
+      ttlMs: resolveWeakDmHoldTtlMs(account.config.groupLog?.retentionHours),
+    });
+    if (result.status === "duplicate") {
+      runtime.log?.(
+        `meshtastic: weak-encryption DM from ${message.senderId} already held (packet ${message.messageId})`,
+      );
+      return;
+    }
+    if (result.status !== "held") {
+      runtime.log?.(
+        `meshtastic: drop weak-encryption DM from ${message.senderId} (hold ${result.status}, grade=${params.grade})`,
+      );
+      return;
+    }
+    const outcome = await notifyOwnerInMainSession({
+      system: params.core.system,
+      text: formatWeakDmAlert(result.entry, result.pendingForSender),
+      contextKey: `meshtastic:weak-dm:${account.accountId}:${message.senderNodeNum}`,
+      log: (line) => runtime.log?.(line),
+    });
+    runtime.log?.(
+      `meshtastic: held weak-encryption DM from ${message.senderId} (grade=${params.grade} code=${result.entry.code} owner notice=${outcome})`,
+    );
+  } catch (err) {
+    runtime.error?.(`meshtastic: weak-encryption DM hold failed, message dropped: ${String(err)}`);
+  }
+}
+
 async function deliverMeshtasticReply(params: {
   payload: OutboundReplyPayload;
   cfg: CoreConfig;
   target: string;
   accountId: string;
-  sendReply?: (target: string, text: string, replyToId?: string) => Promise<void>;
+  sendReply?: (target: string, text: string, replyToId?: string, sessionKey?: string) => Promise<void>;
+  sessionKey?: string;
   statusSink?: (patch: { lastOutboundAt?: number }) => void;
 }) {
   await deliverFormattedTextWithAttachments({
     payload: params.payload,
     send: async ({ text, replyToId }) => {
       if (params.sendReply) {
-        await params.sendReply(params.target, text, replyToId);
+        if (params.sessionKey) {
+          await params.sendReply(params.target, text, replyToId, params.sessionKey);
+        } else {
+          await params.sendReply(params.target, text, replyToId);
+        }
       } else {
         await sendMessageMeshtastic(params.target, text, {
           cfg: params.cfg,
           accountId: params.accountId,
+          sessionKey: params.sessionKey,
           replyTo: replyToId,
         });
       }
@@ -115,14 +203,69 @@ async function deliverMeshtasticReply(params: {
   });
 }
 
+/**
+ * The airtime budget the inbound turn budget derives from: every answered
+ * turn costs at least one packet, so the per-session send limit caps turns
+ * per sender and the effective account send limit (which follows the airtime
+ * budget) caps turns per account. With the packet limit off and the airtime
+ * budget on, the account cap is the full-size packets that fit the budget.
+ */
+function airtimeTurnLimits(
+  accountId: string,
+  cfg: {
+    sendRateLimit?: unknown;
+    sessionSendRateLimit?: unknown;
+    airtimeBudget?: unknown;
+    textChunkLimit?: number;
+  },
+): AirtimeTurnLimits {
+  const airtime = resolveAccountAirtime(accountId, cfg.airtimeBudget);
+  const chunkLimitBytes = resolveChunkLimitBytes(cfg.textChunkLimit);
+  const account = effectiveSendRateLimitConfig({ sendRateLimit: cfg.sendRateLimit, airtime, chunkLimitBytes });
+  const session = resolveSessionSendRateLimitConfig(
+    cfg.sessionSendRateLimit as Record<string, unknown> | undefined,
+  );
+  let accountLimit: AirtimeTurnLimits["account"];
+  if (account.enabled) {
+    accountLimit = { max: account.maxSends, windowMs: account.windowMs };
+  } else if (airtime.budget.enabled) {
+    accountLimit = {
+      max: packetsThatFit(airtime.budget, airtime.budget.windowMs, fullPacketMs(airtime.radio, chunkLimitBytes)),
+      windowMs: airtime.budget.windowMs,
+    };
+  }
+  return {
+    sender: session.enabled ? { max: session.maxSends, windowMs: session.windowMs } : undefined,
+    account: accountLimit,
+  };
+}
+
 export async function handleMeshtasticInbound(params: {
   message: MeshtasticInboundMessage;
   account: ResolvedMeshtasticAccount;
   config: CoreConfig;
   runtime: RuntimeEnv;
   myNodeNum?: number | null;
-  sendReply?: (target: string, text: string, replyToId?: string) => Promise<void>;
+  sendReply?: (target: string, text: string, replyToId?: string, sessionKey?: string) => Promise<void>;
   statusSink?: (patch: { lastInboundAt?: number; lastOutboundAt?: number }) => void;
+  /** Inbound durability store (#8). When present, session-bound frames are logged before dispatch and the cursor advances after the host accepts the turn. */
+  durability?: DurabilityStore | null;
+  /** Set when dispatching from the startup replay path: skips intake logging and binds dispatch marks to the stored event id. */
+  replayOf?: number;
+  /** The stored LOCAL receive time of a replayed event (for the agent-visible replay tag). */
+  replayReceivedAt?: number;
+  /**
+   * Digest mode (groupMonitorMode "digest", port of openclaw-meshcore #7):
+   * called for an admitted channel message instead of routing it to an agent
+   * session. When set, the message never wakes a session.
+   */
+  onAdmittedGroup?: (message: MeshtasticInboundMessage) => void | Promise<void>;
+  /**
+   * Set only when the owner approved this held weak-encryption DM with
+   * /meshtastic_approve. Skips the hold for this one message; every other
+   * gate (identity, access, budgets) runs again with the current config.
+   */
+  weakDmApproved?: boolean;
 }): Promise<void> {
   const { message, account, config, runtime } = params;
   const core = getMeshtasticRuntime();
@@ -137,7 +280,42 @@ export async function handleMeshtasticInbound(params: {
     return;
   }
 
-  params.statusSink?.({ lastInboundAt: message.timestamp });
+  params.statusSink?.({
+    lastInboundAt: params.replayOf !== undefined ? Date.now() : message.timestamp,
+  });
+
+  // Identity gate (#33, ClawScan MCP07): BEFORE access resolution, pairing,
+  // the durability probe and intake. A drop here has no side effects — no
+  // pairing request, no reply, no intake, no agent route; a replayed forged
+  // event dead-letters instead of looping. Pure function, same call in
+  // monitor.ts — never a copy.
+  const gate = evaluateIdentityGate({
+    accountId: account.accountId,
+    senderNodeNum: message.senderNodeNum,
+    isGroup: message.isGroup,
+    senderIdentity: message.senderIdentity,
+    accountConfig: account.config,
+    coreConfig: config,
+    replay: params.replayOf !== undefined,
+  });
+  if (gate.action === "drop") {
+    logIdentityGateDrop({
+      accountId: account.accountId,
+      senderNodeNum: message.senderNodeNum,
+      senderId: message.senderId,
+      isGroup: message.isGroup,
+      decision: gate,
+      log: (line) => runtime.log?.(line),
+    });
+    if (params.replayOf !== undefined) {
+      params.durability?.deadLetter(
+        account.accountId,
+        params.replayOf,
+        `identity-gate:${gate.reason ?? "unknown"}`,
+      );
+    }
+    return;
+  }
 
   const dmPolicy = account.config.dmPolicy ?? "pairing";
   const defaultGroupPolicy = resolveDefaultGroupPolicy(config);
@@ -155,8 +333,12 @@ export async function handleMeshtasticInbound(params: {
     log: (line) => runtime.log?.(line),
   });
 
-  const groupMatch = resolveMeshtasticGroupMatch({
-    groups: account.config.groups,
+  // Host-aware group map (#43): a single named account's explicit groups:{}
+  // inherits root channels.meshtastic.groups. Admission, mention, tool-policy
+  // presence, systemPrompt and skills all read this one match.
+  const groupMatch = resolveMeshtasticEffectiveGroupMatch({
+    cfg: config,
+    account,
     target: message.target,
   });
 
@@ -164,6 +346,11 @@ export async function handleMeshtasticInbound(params: {
     cfg: config as OpenClawConfig,
     surface: CHANNEL_ID,
   });
+  // Command authorization supplied by an allowlist must not become a mention
+  // bypass after the identity gate has stripped command rights. Suppress text
+  // commands in BOTH activation and ingress facts; final context flags below
+  // remain unchanged. Explicit commandIdentity:"policy" keeps legacy behavior.
+  const ingressAllowTextCommands = gate.suppressCommands ? false : allowTextCommands;
   const hasControlCommand = core.channel.text.hasControlCommand(rawBody, config as OpenClawConfig);
   const mentionRegexes = core.channel.mentions.buildMentionRegexes(config as OpenClawConfig);
   const wasMentioned = core.channel.mentions.matchesMentionPatterns(rawBody, mentionRegexes);
@@ -178,17 +365,15 @@ export async function handleMeshtasticInbound(params: {
       ? groupMatch.groupConfig.allowFrom
       : groupMatch.wildcardConfig?.allowFrom,
   );
-  const channelAllowlistedWithoutSenderFilter =
-    groupPolicy === "allowlist" &&
-    message.isGroup &&
-    groupMatch.allowed &&
-    groupMatch.hasConfiguredGroups &&
-    !hasEntries(account.config.groupAllowFrom) &&
-    !hasEntries(routeGroupAllowFrom);
-  const accessGroupPolicy: MeshtasticGroupPolicy = channelAllowlistedWithoutSenderFilter
-    ? "open"
-    : groupPolicy === "open" &&
-        (hasEntries(account.config.groupAllowFrom) || hasEntries(routeGroupAllowFrom))
+  // Fail-closed (2026.10.27): with groupPolicy "allowlist" a channel message
+  // must pass BOTH the channel gate and a sender gate. When neither
+  // groupAllowFrom nor a per-group allowFrom names anyone, NOBODY is admitted.
+  // Pre-2026.10.27 this combination silently became "open", letting every
+  // sender on a listed public channel trigger the agent (the ClawHub audit
+  // finding that produced this change).
+  const accessGroupPolicy: MeshtasticGroupPolicy =
+    groupPolicy === "open" &&
+    (hasEntries(account.config.groupAllowFrom) || hasEntries(routeGroupAllowFrom))
       ? "allowlist"
       : groupPolicy;
 
@@ -226,24 +411,156 @@ export async function handleMeshtasticInbound(params: {
       groupAllowFromFallbackToAllowFrom: false,
       activation: {
         requireMention: message.isGroup && requireMention,
-        allowTextCommands,
+        allowTextCommands: ingressAllowTextCommands,
       },
     },
     allowFrom: account.config.allowFrom,
     groupAllowFrom: account.config.groupAllowFrom,
     command: {
-      allowTextCommands,
+      allowTextCommands: ingressAllowTextCommands,
       hasControlCommand,
     },
   });
   const commandAuthorized = access.commandAccess.authorized;
 
+  // Replay path (#8): admission flipped while we were down (config changed).
+  // The attempt was already counted at claim time; release the claim — the
+  // event goes back to pending and dead-letters at maxDispatchAttempts.
+  if (params.replayOf !== undefined && access.ingress.admission !== "dispatch") {
+    params.durability?.releaseClaim(
+      account.accountId,
+      params.replayOf,
+      `admission flipped on replay (${access.ingress.admission})`,
+    );
+    runtime.log?.(
+      `meshtastic: replay event ${params.replayOf} no longer admitted (${access.ingress.admission}) — claim released`,
+    );
+    return;
+  }
+
+  // Tapback (#95): a reaction becomes a system event on the routed session,
+  // read by the agent on its next turn. No turn, no reply, no pairing
+  // challenge, no durability row. Same identity gate and access checks as a
+  // message; an unadmitted sender's reaction is dropped.
+  if (message.reaction) {
+    if (access.ingress.admission !== "dispatch") {
+      runtime.log?.(
+        `meshtastic: drop reaction from ${message.senderId} (admission=${access.ingress.admission})`,
+      );
+      return;
+    }
+    const replyId = message.reaction.replyId;
+    if (
+      message.isGroup &&
+      (replyId === undefined || !isOwnSentPacket(account.accountId, replyId))
+    ) {
+      // Group reactions only count when they point at the agent's own
+      // message ("own" mode); others' tapbacks are channel noise.
+      return;
+    }
+    const reactionRoute = resolveAgentRoute({
+      cfg: config as OpenClawConfig,
+      channel: CHANNEL_ID,
+      accountId: account.accountId,
+      peer: {
+        kind: message.isGroup ? "group" : "direct",
+        id: message.isGroup ? message.target : message.senderId,
+      },
+    });
+    const queued = enqueueSystemEvent(
+      formatReactionNote({
+        emoji: message.reaction.emoji,
+        senderId: message.senderId,
+        replyToId: replyId !== undefined ? String(replyId) : undefined,
+        isGroup: message.isGroup,
+        target: message.target,
+      }),
+      {
+        sessionKey: reactionRoute.sessionKey,
+        contextKey: `meshtastic:reaction:${account.accountId}:${message.senderNodeNum}:${message.messageId}`,
+        replace: true,
+      },
+    );
+    runtime.log?.(
+      `meshtastic: reaction from ${message.senderId}${replyId !== undefined ? ` on packet ${replyId}` : ""} ${queued ? "queued for the session" : "not queued"} (no agent turn)`,
+    );
+    return;
+  }
+
+  // Durability duplicate probe (#8): persistent dedupe collapses firmware
+  // retransmissions and reconnect re-deliveries BEFORE any dispatch work.
+  const store = params.durability ?? null;
+  const dedupeKey = meshtasticDedupeKey({
+    senderNodeNum: message.senderNodeNum,
+    packetId: message.messageId,
+  });
+  // m7: a duplicate hit on a COMPLETE row is a drop; a hit on a pending /
+  // inflight row is a redelivery we must dispatch (its first attempt failed).
+  const existingDupe =
+    store && params.replayOf === undefined
+      ? store.findDuplicate(account.accountId, dedupeKey)
+      : null;
+  if (existingDupe && (existingDupe.state === "dispatched" || existingDupe.state === "dead")) {
+    runtime.log?.(
+      `meshtastic: drop duplicate inbound (sender ${message.senderId} packet ${message.messageId})`,
+    );
+    return;
+  }
+  const redeliverEventId = existingDupe?.id;
+
   if (access.ingress.admission === "pairing-required") {
+    // Pairing identity gate (B1, review round 3): a pairing challenge costs
+    // airtime and shares the agent send budget, so an unverified sender gets
+    // none — a forged spray must not silence the agent or evict real
+    // requests. No reply, no pairing request, no dispatch.
+    if ((account.config.pairingIdentity ?? "verified") === "verified" && gate.grade !== "pki-verified") {
+      logIdentityGateDrop({
+        accountId: account.accountId,
+        senderNodeNum: message.senderNodeNum,
+        senderId: message.senderId,
+        isGroup: false,
+        decision: {
+          action: "drop",
+          reason: "pairing-unverified",
+          suppressCommands: true,
+          grade: gate.grade,
+          ...(gate.keyFp ? { keyFp: gate.keyFp } : {}),
+        },
+        log: (line) => runtime.log?.(line),
+      });
+      if (params.replayOf !== undefined) {
+        params.durability?.deadLetter(
+          account.accountId,
+          params.replayOf,
+          "identity-gate:pairing-unverified",
+        );
+      }
+      return;
+    }
     await pairing.issueChallenge({
       senderId: message.senderId,
       senderIdLine: `Your Meshtastic node id: ${message.senderId}`,
       meta: { name: message.senderId },
       sendPairingReply: async (text) => {
+        // Pairing replies carry their own budget (B1): even with
+        // pairingIdentity "any" a spray can never consume the agent's.
+        if (!consumePairingReplyBudget(account.accountId)) {
+          logIdentityGateDrop({
+            accountId: account.accountId,
+            senderNodeNum: message.senderNodeNum,
+            senderId: message.senderId,
+            isGroup: false,
+            decision: {
+              action: "drop",
+              reason: "pairing-budget",
+              suppressCommands: true,
+              grade: gate.grade,
+              ...(gate.keyFp ? { keyFp: gate.keyFp } : {}),
+            },
+            log: (line) => runtime.log?.(line),
+          });
+          return;
+        }
         await deliverMeshtasticReply({
           payload: { text },
           cfg: config,
@@ -292,8 +609,59 @@ export async function handleMeshtasticInbound(params: {
     return;
   }
 
+  // PKI mismatch admission is decided by the identity gate (#33) BEFORE
+  // access resolution — nothing here re-checks it.
+
+  // Digest mode hook: an admitted channel message is recorded in the group
+  // log and does not wake a session. Digest traffic is not durability-logged:
+  // the group-log file is its record. A replayed event (stored while the
+  // account ran in session mode) is recorded and marked dispatched.
+  if (message.isGroup && params.onAdmittedGroup) {
+    await params.onAdmittedGroup(message);
+    if (store && params.replayOf !== undefined) {
+      store.markDispatched(account.accountId, params.replayOf);
+    }
+    return;
+  }
+
+  // Weak-encryption DM hold: a DM that did not arrive PKI-encrypted is not
+  // given to the agent. It is held in memory, the owner is told in the main
+  // session (without the text), and only an owner approval releases it.
+  if (
+    !message.isGroup &&
+    !params.weakDmApproved &&
+    resolveWeakDmHoldMode(account.config.weakDmHold) === "hold" &&
+    isWeakDmGrade(gate.grade)
+  ) {
+    await holdAndNotify({ message, account, runtime, grade: gate.grade, core });
+    if (store && params.replayOf !== undefined) {
+      store.markDispatched(account.accountId, params.replayOf);
+    }
+    return;
+  }
+
+  // Inbound turn budget (backlog row 9, port of openclaw-meshcore): cap
+  // admitted agent turns per sender and per account. Live traffic only; a
+  // replay was charged when it arrived. Over budget the message is dropped
+  // before routing and durability intake: no turn, no reply, no airtime.
+  if (params.replayOf === undefined) {
+    const budgetDecision = chargeInboundTurn({
+      accountId: account.accountId,
+      senderKey: message.senderId,
+      budget: resolveTurnBudget(account.config.inboundTurnBudget, airtimeTurnLimits(account.accountId, account.config)),
+    });
+    if (!budgetDecision.allowed) {
+      if (budgetDecision.log) {
+        runtime.log?.(
+          `meshtastic: drop inbound turn (${budgetDecision.scope} budget) account=${account.accountId} sender ${message.senderId} retryAfterMs=${budgetDecision.retryAfterMs} (further drops for this sender are not logged in this window)`,
+        );
+      }
+      return;
+    }
+  }
+
   const peerId = message.isGroup ? message.target : message.senderId;
-  const { route, buildEnvelope } = resolveInboundRouteEnvelopeBuilderWithRuntime({
+  const route = resolveAgentRoute({
     cfg: config as OpenClawConfig,
     channel: CHANNEL_ID,
     accountId: account.accountId,
@@ -301,19 +669,204 @@ export async function handleMeshtasticInbound(params: {
       kind: message.isGroup ? "group" : "direct",
       id: peerId,
     },
-    runtime: core.channel,
-    sessionStore: config.session?.store,
   });
 
+  // OpenClaw's main group scope removes the group id from the session key;
+  // the host then cannot invoke the group policy adapter for this turn. Do
+  // not let a global default or binding override silently shed a configured
+  // base OR sender restriction. Any authored sender map protects the group,
+  // even when this particular sender has no matching entry.
+  if (
+    message.isGroup &&
+    route.groupScope === "main" &&
+    hasMeshtasticGroupToolPolicy(groupMatch)
+  ) {
+    runtime.log?.(
+      "meshtastic: refuse group " +
+        message.target +
+        ' (groupScope="main" would shed its tool policy; set groupScope="per-group" in the effective binding or session config)',
+    );
+    if (params.replayOf !== undefined) {
+      params.durability?.deadLetter(account.accountId, params.replayOf, "group-scope-main");
+    }
+    return;
+  }
+
+  // DM replay history (#93): the durability dedupe above covers 24 h. A
+  // recorded DM re-sent on air later would otherwise pass again with the
+  // original sender's identity, so admitted DMs are remembered by
+  // (from, packet id) for 30 days and a repeat is dropped. Exempt: a replay
+  // from the plugin's own durability store (replayOf) and a redelivery of a
+  // pending durability row (redeliverEventId); both are the same frame
+  // finishing its first delivery, not a new one. Check and record run
+  // synchronously together, so two concurrent copies cannot both pass.
+  // Channel messages keep the 24 h durability window only.
+  if (!message.isGroup) {
+    const dmPacketId = parseDmPacketId(message.messageId);
+    if (dmPacketId !== undefined) {
+      const historyLog = (line: string) => runtime.log?.(line);
+      if (params.replayOf === undefined && redeliverEventId === undefined) {
+        const seen = checkDmReplay({
+          accountId: account.accountId,
+          from: message.senderNodeNum,
+          packetId: dmPacketId,
+          log: historyLog,
+        });
+        if (seen.replay) {
+          logDmReplayDrop({
+            accountId: account.accountId,
+            senderId: message.senderId,
+            packetId: dmPacketId,
+            firstAdmittedAt: seen.firstAdmittedAt,
+            log: historyLog,
+          });
+          return;
+        }
+      }
+      recordDmAdmitted({
+        accountId: account.accountId,
+        from: message.senderNodeNum,
+        packetId: dmPacketId,
+        verified:
+          message.senderIdentity?.grade === "pki-verified" &&
+          message.senderIdentity.firstContact !== true,
+        log: historyLog,
+      });
+    }
+  }
+
+  // Durability intake + claim (#8): session-bound frames are logged as
+  // admitted (admission is decided above) and claimed with a lease BEFORE any
+  // dispatch work. Attempts count at claim, so process deaths and crash loops
+  // are bounded by maxDispatchAttempts.
+  let durabilityEventId: number | undefined = params.replayOf ?? redeliverEventId;
+  if (store && durabilityEventId === undefined) {
+    const res = store.intake({
+      accountId: account.accountId,
+      dedupeKey,
+      kind: message.isGroup ? "group" : "direct",
+      peerId: message.isGroup ? message.target : message.senderId,
+      senderLabel: message.senderId,
+      senderTs: message.timestamp,
+      body: rawBody,
+      rawJson: JSON.stringify(message),
+    });
+    if (res.duplicate) {
+      runtime.log?.(
+        `meshtastic: drop duplicate inbound (sender ${message.senderId} packet ${message.messageId})`,
+      );
+      return;
+    }
+    if (res.id >= 0) {
+      durabilityEventId = res.id;
+    } else {
+      // Partial store failure (review M-2): dispatch WITHOUT durability rather
+      // than drop — persistence must never be a single point of failure.
+      runtime.log?.("meshtastic: durability intake degraded — dispatching without persistence");
+    }
+  }
+  // Live path claims its event (replay arrives pre-claimed by claimNext —
+  // claiming twice would double-count the attempt).
+  const durCfg = { ...DEFAULT_DURABILITY_CONFIG, ...account.config.durability };
+  if (store && durabilityEventId !== undefined && params.replayOf === undefined) {
+    const verdict = store.claim(
+      account.accountId,
+      durabilityEventId,
+      durCfg.maxDispatchAttempts,
+      durCfg.leaseMs,
+    );
+    if (verdict !== "claimed") {
+      runtime.log?.(
+        `meshtastic: inbound event ${durabilityEventId} not dispatched (claim: ${verdict})`,
+      );
+      return;
+    }
+  }
+
   const fromLabel = message.isGroup ? message.target : message.senderId;
-  const { storePath, body } = buildEnvelope({
+  const { storePath, envelopeOptions, previousTimestamp } =
+    await resolveInboundSessionEnvelopeContextAsync({
+      cfg: config as OpenClawConfig,
+      agentId: route.agentId,
+      sessionKey: route.sessionKey,
+    });
+  const buildEnvelope = await createChannelInboundEnvelopeBuilderAsync({
+    cfg: config as OpenClawConfig,
+    route: { agentId: route.agentId, sessionKey: route.sessionKey },
+  });
+  const body = buildEnvelope({
     channel: "Meshtastic",
     from: fromLabel,
     timestamp: message.timestamp,
     body: rawBody,
+    previousTimestamp,
+    envelope: envelopeOptions,
   });
 
   const groupSystemPrompt = groupMatch.groupConfig?.systemPrompt?.trim() || undefined;
+
+  // Sender identity (issue #7) rides the envelope as STRUCTURED channel
+  // context — the same spoof-proof mechanism as the replay tag below — never
+  // string-concatenated into the message text where a sender could forge it.
+  // A replayed "signed" annotation (#90) is re-checked against the current
+  // pin; a stale one is shown as psk-grade. Display only, like the grade.
+  const senderIdentity =
+    message.senderIdentity?.grade === "signed" && params.replayOf !== undefined
+      ? revalidateSignedIdentity(account.accountId, message.senderNodeNum, message.senderIdentity)
+      : message.senderIdentity;
+  const structuredContext = [
+    ...(senderIdentity
+      ? [
+          {
+            label: "Meshtastic Sender Identity",
+            source: "meshtastic",
+            type: "mesh_sender_identity",
+            payload: {
+              grade: senderIdentity.grade,
+              ...(senderIdentity.keyFp ? { keyFp: senderIdentity.keyFp } : {}),
+              ...(senderIdentity.firstContact ? { firstContact: true } : {}),
+              ...(senderIdentity.detail ? { detail: senderIdentity.detail } : {}),
+            },
+          },
+        ]
+      : []),
+    // #83: tell the agent when a channel's key is publicly known, so it does
+    // not treat a channel sender number as proof of identity.
+    ...(message.isGroup && message.channelKey
+      ? [
+          {
+            label: "Meshtastic Channel Key",
+            source: "meshtastic",
+            type: "mesh_channel_key",
+            payload: {
+              channel: message.meshChannel,
+              key: message.channelKey,
+              ...(message.channelKey === "public"
+                ? {
+                    detail:
+                      "Publicly known key (default, simpleN or none): anyone in range can read this channel and post as any sender.",
+                  }
+                : {}),
+            },
+          },
+        ]
+      : []),
+    ...(params.replayOf !== undefined
+      ? [
+          {
+            label: "Meshtastic Replay",
+            source: "meshtastic",
+            type: "mesh_replay",
+            payload: {
+              replayed: true,
+              receivedAt: params.replayReceivedAt ?? message.timestamp,
+              senderTs: message.timestamp,
+              replayedAt: Date.now(),
+            },
+          },
+        ]
+      : []),
+  ];
 
   const ctxPayload = core.channel.reply.finalizeInboundContext({
     Body: body,
@@ -338,52 +891,113 @@ export async function handleMeshtasticInbound(params: {
     Timestamp: message.timestamp,
     OriginatingChannel: CHANNEL_ID,
     OriginatingTo: `meshtastic:${peerId}`,
-    CommandAuthorized: commandAuthorized,
+    CommandAuthorized: gate.suppressCommands ? false : commandAuthorized,
+    // #33: when the gate strips command rights, tell the host to skip command
+    // interpretation entirely (OpenClaw >= 2026.10.5 honours the flag; the
+    // a2a channel uses the same mechanism).
+    ...(gate.suppressCommands ? { CommandInterpretationSuppressed: true } : {}),
     ReplyToId: message.replyToId,
+    ChannelStructuredContext:
+      structuredContext.length > 0 ? structuredContext : undefined,
   });
 
-  await core.channel.turn.runAssembled({
-    cfg: config as OpenClawConfig,
+  try {
+    await core.channel.inbound.run({
     channel: CHANNEL_ID,
     accountId: account.accountId,
-    agentId: route.agentId,
-    routeSessionKey: route.sessionKey,
-    storePath,
-    ctxPayload,
-    recordInboundSession: core.channel.session.recordInboundSession,
-    dispatchReplyWithBufferedBlockDispatcher:
-      core.channel.reply.dispatchReplyWithBufferedBlockDispatcher,
-    delivery: {
-      deliver: async (payload) => {
-        await deliverMeshtasticReply({
-          payload,
-          cfg: config,
-          target: peerId,
-          accountId: account.accountId,
-          sendReply: params.sendReply,
-          statusSink: params.statusSink,
-        });
-      },
-      onError: (err, info) => {
-        runtime.error?.(`meshtastic ${info.kind} reply failed: ${String(err)}`);
-      },
-    },
-    replyPipeline: {},
-    replyOptions: {
-      // Meshtastic is plain text over LoRa; message_tool_only adds an internal
-      // delivery hint to the agent prompt and expects visible sends via the
-      // message tool, which does not fit this channel.
-      sourceReplyDeliveryMode: "automatic",
-      skillFilter: groupMatch.groupConfig?.skills,
-      disableBlockStreaming:
-        typeof account.config.blockStreaming === "boolean"
-          ? !account.config.blockStreaming
-          : undefined,
-    },
-    record: {
-      onRecordError: (err) => {
-        runtime.error?.(`meshtastic: failed updating session meta: ${String(err)}`);
-      },
+    raw: message,
+    adapter: {
+      ingest: () => ({
+        id: message.messageId,
+        timestamp: message.timestamp,
+        rawText: rawBody,
+        raw: message,
+      }),
+      classify: () => ({
+        canStartAgentTurn: true,
+        kind: "message" as const,
+      }),
+      resolveTurn: () => ({
+        cfg: config as OpenClawConfig,
+        channel: CHANNEL_ID,
+        accountId: account.accountId,
+        agentId: route.agentId,
+        routeSessionKey: route.sessionKey,
+        storePath,
+        ctxPayload,
+        recordInboundSession: core.channel.session.recordInboundSession,
+        dispatchReplyWithBufferedBlockDispatcher:
+          core.channel.reply.dispatchReplyWithBufferedBlockDispatcher,
+        delivery: {
+          deliver: async (payload) => {
+            await deliverMeshtasticReply({
+              payload,
+              cfg: config,
+              target: peerId,
+              accountId: account.accountId,
+              sessionKey: route.sessionKey,
+              sendReply: params.sendReply,
+              statusSink: params.statusSink,
+            });
+          },
+          onError: (err, info) => {
+            runtime.error?.(`meshtastic ${info.kind} reply failed: ${err instanceof Error ? err.message : JSON.stringify(err)}`);
+          },
+        },
+        replyPipeline: {},
+        replyOptions: {
+          // Meshtastic is plain text over LoRa; message_tool_only adds an internal
+          // delivery hint to the agent prompt and expects visible sends via the
+          // message tool, which does not fit this channel.
+          sourceReplyDeliveryMode: "automatic",
+          skillFilter: groupMatch.groupConfig?.skills,
+          disableBlockStreaming: resolveMeshtasticDisableBlockStreaming(account.config),
+        },
+        record: {
+          onRecordError: (err) => {
+            runtime.error?.(`meshtastic: failed updating session meta: ${String(err)}`);
+          },
+        },
+        onFinalize: (result: {
+          dispatched: boolean;
+          admission?: { kind?: string };
+          dispatchResult?: { deferredToActiveRun?: "steer" | "followup" } | null;
+        }) => {
+          if (!store || durabilityEventId === undefined) {
+            return;
+          }
+          if (result.dispatchResult?.deferredToActiveRun === "followup") {
+            // Queued behind a busy session: the host has ACCEPTED it into its
+            // follow-up queue (review round-3 m6) — mark dispatched. Residual,
+            // documented: the queue is in-memory, so a host crash before the
+            // drain loses that one follow-up; no plugin can close that gap.
+            runtime.log?.(
+              `meshtastic: event ${durabilityEventId} accepted into the host follow-up queue`,
+            );
+            store.markDispatched(account.accountId, durabilityEventId);
+            return;
+          }
+          if (result.dispatched && result.admission?.kind === "dispatch") {
+            store.markDispatched(account.accountId, durabilityEventId);
+          } else {
+            store.releaseClaim(
+              account.accountId,
+              durabilityEventId,
+              `turn not dispatched (${result.admission?.kind ?? "unknown"})`,
+            );
+          }
+        },
+      }),
     },
   });
+  } catch (err) {
+    if (store && durabilityEventId !== undefined) {
+      store.releaseClaim(
+        account.accountId,
+        durabilityEventId,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    throw err;
+  }
 }

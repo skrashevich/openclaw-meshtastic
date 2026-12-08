@@ -3,7 +3,7 @@ import type { ChannelConfigUiHint } from "openclaw/plugin-sdk/core";
 export const meshtasticChannelConfigUiHints = {
   "": {
     label: "Meshtastic",
-    help: "Meshtastic mesh channel via official protobuf transports: HTTP API (4433), native TCP (4403, e.g. go-meshtastic-serial2tcp), or USB serial.",
+    help: "Meshtastic mesh channel via official protobuf transports: HTTP API (80, or 443 with TLS), native TCP (4403, e.g. go-meshtastic-serial2tcp), or USB serial.",
   },
   transport: {
     label: "Meshtastic Transport",
@@ -11,11 +11,11 @@ export const meshtasticChannelConfigUiHints = {
   },
   host: {
     label: "Meshtastic Host",
-    help: "Hostname or IP for http/tcp. Optional port suffix (host:4433 or host:4403) is supported.",
+    help: "Hostname or IP for http/tcp. Optional port suffix (host:80 or host:4403) is supported.",
   },
   port: {
     label: "Meshtastic Port",
-    help: "Port for the selected transport (default 4433 for http, 4403 for tcp). Ignored when host includes a port.",
+    help: "Port for the selected transport (default 4403 for tcp, 80 for http, 443 for http with tls). Ignored when host includes a port.",
   },
   tls: {
     label: "Meshtastic TLS",
@@ -39,14 +39,83 @@ export const meshtasticChannelConfigUiHints = {
   },
   groupPolicy: {
     label: "Meshtastic Group Policy",
-    help: 'Broadcast channel access control. "allowlist" requires channels.meshtastic.groups keys such as "channel:0".',
+    help: 'Broadcast channel access (default "disabled": channel traffic never triggers the agent). "allowlist" admits only the channels you list, NOT senders — pair it with groupAllowFrom or a per-group allowFrom and requireMention:true, or anyone on a public channel can trigger a session.',
+  },
+  groupTransmit: {
+    label: "Meshtastic Group Transmit",
+    help: "Default false: the send path refuses every channel/broadcast message (LoRa airtime rule). Set true to opt in to group transmission. The reserved broadcast address (4294967295 / ^all) is always refused.",
+  },
+  inboundTurnBudget: {
+    label: "Meshtastic Inbound Turn Budget",
+    help: "Caps admitted agent turns. Default on and derived from the airtime budget: perSender = sessionSendRateLimit.maxSends, perAccount = the effective sendRateLimit.maxSends, each over its own window (10 per sender and 26 per account per 10 minutes on LongFast by default). perSender, perAccount and windowMs can only make it tighter. Over budget, a message is dropped with one log line per sender and window: no agent turn, no reply, no airtime. Replays after a restart are not charged.",
+  },
+  groupMonitorMode: {
+    label: "Meshtastic Group Monitor Mode",
+    help: '"digest" (default) writes admitted channel messages to state/meshtastic-group-log.jsonl without waking an agent session. "session" routes each one to an agent session. Only applies when groupPolicy admits channel traffic (default "disabled").',
+  },
+  groupLog: {
+    label: "Meshtastic Group Log Limits",
+    help: "Digest log limits. retentionHours (default 72) drops older entries; maxBytes (default 5242880, 5 MiB) drops the oldest entries when the file grows past it. The log keeps full message text on disk, readable by the gateway user only. respectOkToMqtt (default false) set to true logs a text on a default-key channel only when its sender set OK to MQTT; channels with your own key are always logged. ownNodes lists node ids that are then always logged, e.g. your own handhelds.",
+  },
+  sensorAlerts: {
+    label: "Meshtastic Sensor Alerts",
+    help: "Default off. When enabled, detection-sensor packets (DETECTION_SENSOR_APP) from the node ids in allowFrom become a note in the main agent session: no agent turn, no reply, nothing transmitted. There is no wildcard. minIntervalMs (default 300000, 5 minutes) allows at most one note per node in that window. Sensor packets are unverified; anyone with the channel key can send one.",
   },
   textChunkLimit: {
     label: "Meshtastic Text Chunk Limit",
     help: "Maximum characters per outbound mesh text message (default ~200). Long replies are split into chunks.",
   },
+  chunkNumbering: {
+    label: "Meshtastic Chunk Numbering",
+    help: 'Default false. When true, multi-part replies start each part with "[n/N] " so the receiver can see missing or out-of-order parts. The prefix (6 bytes or more) counts against textChunkLimit, so a long reply can need one more packet. Single-part replies are never prefixed.',
+  },
+  sendRateLimit: {
+    label: "Meshtastic Send Rate Limit",
+    help: "Flood guard: caps outbound airtime packets per rolling window. DM default follows airtimeBudget: the full-size packets that fit in its share of the window (26 per 10 minutes on LongFast, fewer on slower presets), or 20 with airtimeBudget off. Group channels: 3. An explicit maxSends wins. Refuses with a retry hint when tripped. Set enabled:false to disable.",
+  },
+  airtimeBudget: {
+    label: "Meshtastic Airtime Budget",
+    help: "Charges every sent packet its real LoRa time on air, computed from the node's radio settings (LongFast until the node reports them), and refuses a message whole when the bot would exceed dutyCyclePercent of the rolling window. Default on, 9% of one hour (324 s): EU868 allows 10% for all node traffic, 1% stays free for relays, telemetry and ACKs. Charges persist across gateway restarts. Measured guards from the node's own telemetry (used while under 5 minutes old): nodeCeilingPercent (default 10) refuses when the node's measured TX share of the last hour (airUtilTx, all its traffic) would pass it; busyChannelPercent (default 25, the firmware's polite limit; 0 turns it off) refuses while channel utilization is at or above it. All three percentages accept up to 100 to loosen the limits (other regions, licensed operation): that is a security change, and the band rules are the operator's responsibility.",
+  },
+  sessionSendRateLimit: {
+    label: "Per-Session Send Rate Limit",
+    help: "Low-level flood guard per producing session (defaults: 10 DM packets and 2210 trimmed UTF-8 text bytes per 10 minutes; 3 group packets and 2210 bytes). Throws a typed retry error before device I/O; no global hooks or queue. Named accounts inherit the root and partial overrides deep-merge. 2026.10.5 adapter sends without a producing key are account-only; plugin auto-replies still use their route key. enabled:false affects only this layer.",
+  },
+  durability: {
+    label: "Inbound Durability",
+    help: "At-least-once inbound delivery across gateway restarts (default on, no setup). Admitted frames are logged locally before dispatch and replayed after a restart — updates and crashes no longer eat messages; a restart mid-turn can duplicate a reply. Pending bodies are blanked at terminal states. Disable only if you cannot accept a pending-body copy at rest (delete the .sqlite + sidecars when opting out).",
+  },
   logInboundMessageContent: {
     label: "Log Inbound Message Content",
     help: "When true, Gateway logs include up to 80 characters of inbound mesh text. Default is false (metadata only: sender, target, message id, length).",
   },
+  dmIdentity: {
+    label: "DM Sender Identity",
+    help: "Who may DM the agent (2026.11.1 identity gate): known-keys (default) requires a PKI-verified DM from every number the keybook anchors; strict requires PKI verification from every DM; off restores 2026.10.35 behaviour (forged senders admitted — not recommended).",
+  },
+  weakDmHold: {
+    label: "Weak-Encryption DM Hold",
+    help: "hold (default): a DM that did not arrive PKI-encrypted is not given to the agent. It is held for up to 36 h (kept in ~/.openclaw/state/meshtastic-held-dms.json, mode 0600), the owner is told in the main session without the text, and only /meshtastic_approve <code> from the owner on a non-mesh channel releases that one message (/meshtastic_deny discards it). The owner must be listed in commands.ownerAllowFrom (for example whatsapp:+43...). off: such DMs go to the agent as before.",
+  },
+  pairingIdentity: {
+    label: "Pairing Identity",
+    help: "Who may request a pairing code: verified (default) only from a PKI-verified DM — forged senders get no reply, no airtime, no request. any restores 2026.10.35 behaviour (pairing replies still capped at 3 per 10 minutes per account). Pre-2.5 firmware nodes cannot pair under verified.",
+  },
+  commandIdentity: {
+    label: "Command Identity",
+    help: "When mesh messages may run commands: verified (default) only from a PKI-verified DM with key continuity; policy restores 2026.10.35 behaviour (forged senders are command-capable — not recommended).",
+  },
+  pkiMismatch: {
+    label: "PKI Mismatch Policy",
+    help: "How a sender whose PKI provenance conflicts with the pinned keybook entry is admitted: drop (default) refuses it, unverified admits the message marked unverified (legacy escape hatch; with dmIdentity known-keys or strict a mismatch is dropped anyway). Mismatching senders are never admitted as pki-verified either way.",
+  },
+  pkiRepin: {
+    label: "PKI Re-Pin (Key Rotation)",
+    help: "Node ids whose stored key pins are cleared at channel start, so the node's next observed key re-pins (TOFU). Use only after a legitimate rotation (factory reset, replaced radio, re-imported private key) and remove the entry once the node verifies again — while listed, every restart re-opens first-seen.",
+  },
+  pkiManuallyVerified: {
+    label: "PKI Manually Verified Keys",
+    help: "Node ids to trust at the identity gate: a listed id and its DMs must be PKI-verified. Id form (a bare node id) trusts the first pinned key (TOFU) and requires continuity and the verified mark; the key-bound form !id=<base64 32-byte public key> is the only true out-of-band binding — use it for high-value contacts. These pins are never evicted when the key store fills.",
+  },
+
 } satisfies Record<string, ChannelConfigUiHint>;

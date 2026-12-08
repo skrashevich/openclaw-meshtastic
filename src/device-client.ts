@@ -1,4 +1,6 @@
 import { MeshDevice, Types } from "@meshtastic/core";
+import { setAccountRadio, setNodeAirtime } from "./airtime.js";
+import { meshtasticRadioFromLoraConfig } from "./lora-radio.js";
 import { TransportHTTP } from "@meshtastic/transport-http";
 import type { MeshtasticTransport } from "./transport.js";
 
@@ -6,6 +8,14 @@ export type MeshtasticDeviceHandle = {
   accountId: string;
   device: MeshDevice;
   myNodeNum: number | null;
+  /**
+   * Firmware version the attached radio reports in DeviceMetadata (e.g.
+   * "2.7.15.567b8ea"), or null until it arrives. The DM send path refuses on
+   * radios before 2.5, which ignore the pki_encrypted request (issue #91).
+   */
+  firmwareVersion?: string | null;
+  /** True while the transport reports DeviceConnected or DeviceConfigured. */
+  connected?: boolean;
   configure: () => Promise<void>;
 };
 
@@ -20,6 +30,15 @@ type MeshtasticHttpTransportInternals = {
   };
   emitStatus?: (next: Types.DeviceStatusEnum, reason?: string) => void;
 };
+
+/**
+ * True for the attached radio's own DeviceMetadata (FromRadio.metadata),
+ * which @meshtastic/core 2.6.7 dispatches with from = 0. Remote admin
+ * metadata responses carry the sender's node number.
+ */
+export function isLocalDeviceMetadata(meta: { from?: unknown } | null | undefined): boolean {
+  return meta?.from === 0;
+}
 
 export function buildMeshtasticTransportAddress(host: string, port: number): string {
   return `${host}:${port}`;
@@ -70,7 +89,7 @@ function installHttpTransportBackpressure(
   };
 }
 
-async function createMeshtasticTransport(params: {
+export async function createMeshtasticTransport(params: {
   transport: MeshtasticTransport;
   host: string;
   port: number;
@@ -120,6 +139,7 @@ export async function connectMeshtasticDevice(params: {
     accountId: params.accountId,
     device,
     myNodeNum: null,
+    firmwareVersion: null,
     configure: async () => {
       if (params.transport === "http") {
         // HTTP transport starts receiving immediately; configure() waits up to ~60s for
@@ -132,16 +152,101 @@ export async function connectMeshtasticDevice(params: {
     },
   };
 
+  device.events.onDeviceStatus.subscribe((status: Types.DeviceStatusEnum) => {
+    if (
+      status === Types.DeviceStatusEnum.DeviceConnected ||
+      status === Types.DeviceStatusEnum.DeviceConfigured
+    ) {
+      handle.connected = true;
+    } else if (status === Types.DeviceStatusEnum.DeviceDisconnected) {
+      handle.connected = false;
+    }
+  });
+
   device.events.onMyNodeInfo.subscribe((info: { myNodeNum?: number }) => {
     if (typeof info.myNodeNum === "number") {
       handle.myNodeNum = info.myNodeNum;
     }
   });
 
+  // Only the attached radio's own metadata counts. @meshtastic/core fires
+  // this event for the local FromRadio.metadata with from = 0, and ALSO for
+  // ADMIN_APP getDeviceMetadataResponse packets from remote nodes with
+  // from = the sender; a node in range must not be able to set our version.
+  // Optional on the event surface: a library build without the event leaves
+  // the version unknown, which the send path treats as "not known to be old".
+  const metadataEvent = (device.events as unknown as Record<string, unknown>)
+    .onDeviceMetadataPacket as
+    | {
+        subscribe?: (
+          fn: (meta: { from?: unknown; data?: { firmwareVersion?: unknown } }) => void,
+        ) => unknown;
+      }
+    | undefined;
+  metadataEvent?.subscribe?.((meta) => {
+    if (!isLocalDeviceMetadata(meta)) {
+      return;
+    }
+    const version = meta.data?.firmwareVersion;
+    if (typeof version === "string" && version.trim()) {
+      handle.firmwareVersion = version.trim();
+    }
+  });
+
+  // LoRa settings for airtime accounting. Optional chaining: older cores and
+  // test doubles may not expose the event. Never throws (gateway rule).
+  device.events.onConfigPacket?.subscribe((config: { payloadVariant?: { case?: string; value?: unknown } }) => {
+    try {
+      if (config?.payloadVariant?.case === "lora") {
+        setAccountRadio(
+          params.accountId,
+          meshtasticRadioFromLoraConfig(config.payloadVariant.value as Parameters<typeof meshtasticRadioFromLoraConfig>[0]),
+        );
+      }
+    } catch {
+      // Keep the last known (or fallback) radio settings.
+    }
+  });
+
+  // The node's own airtime measurements. With a client connected the firmware
+  // sends its own device metrics to the client about once a minute
+  // (DeviceTelemetryModule, phone-only), plus LocalStats every 15 minutes.
+  // Only packets from this node count. Never throws (gateway rule).
+  device.events.onTelemetryPacket?.subscribe(
+    (packet: { from?: number; data?: { variant?: { case?: string; value?: unknown } } }) => {
+      try {
+        if (handle.myNodeNum === null || packet?.from !== handle.myNodeNum) {
+          return;
+        }
+        const variant = packet.data?.variant;
+        if (variant?.case !== "deviceMetrics" && variant?.case !== "localStats") {
+          return;
+        }
+        const value = variant.value as { airUtilTx?: number; channelUtilization?: number } | undefined;
+        setNodeAirtime(params.accountId, {
+          at: Date.now(),
+          txPercent: value?.airUtilTx,
+          channelPercent: value?.channelUtilization,
+        });
+      } catch {
+        // Keep the last measurement.
+      }
+    },
+  );
+
   devices.set(params.accountId, handle);
 
   if (params.autoConfigure !== false) {
-    await handle.configure();
+    try {
+      await handle.configure();
+    } catch (error) {
+      // Do not leave a half-open handle registered: it would hold the node's
+      // single API client slot and be picked up by the next send.
+      if (devices.get(params.accountId) === handle) {
+        await disconnectMeshtasticDevice(params.accountId);
+      }
+      throw error;
+    }
   }
 
   return handle;
@@ -157,15 +262,16 @@ export async function disconnectMeshtasticDevice(accountId: string): Promise<voi
   // Remove from map immediately so reconnect attempts don't deadlock on
   // the stale handle.
   devices.delete(accountId);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       handle.device.disconnect(),
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
           () => reject(new Error(`disconnect timeout (${DISCONNECT_TIMEOUT_MS}ms)`)),
           DISCONNECT_TIMEOUT_MS,
-        ),
-      ),
+        );
+      }),
     ]);
   } catch (error) {
     // Swallow all errors – the handle is already removed from the map and
@@ -175,6 +281,8 @@ export async function disconnectMeshtasticDevice(accountId: string): Promise<voi
     if (!(error instanceof Error) || !error.message.includes("Invalid state")) {
       // Non-fatal: device already gone from map.
     }
+  } finally {
+    clearTimeout(timer);
   }
 }
 

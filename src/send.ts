@@ -1,8 +1,17 @@
 import {
   createMessageReceiptFromOutboundResults,
   type MessageReceipt,
-} from "openclaw/plugin-sdk/channel-message";
-import { requireRuntimeConfig } from "openclaw/plugin-sdk/plugin-config-runtime";
+} from "openclaw/plugin-sdk/channel-outbound";
+import { recordSentPacket } from "./tapback.js";
+import { meshtasticKeyFingerprint } from "./node-book.js";
+import {
+  encodePkiDmToRadio,
+  generatePkiDmPacketId,
+  isFirmwareWithoutPki,
+  parseFirmwareMajorMinor,
+  resolveDmRecipientKey,
+  type DmRecipientKey,
+} from "./pki-dm.js";
 import { resolveMeshtasticAccount } from "./accounts.js";
 import {
   connectMeshtasticDevice,
@@ -14,16 +23,30 @@ import { rememberOutboundEcho } from "./echo-dedupe.js";
 import {
   formatMeshtasticNodeId,
   isMeshtasticGroupTarget,
+  isReservedMeshtasticBroadcastTarget,
+  isValidMeshtasticNodeNum,
+  MESHTASTIC_BROADCAST_NODE_NUM,
   normalizeMeshtasticMessagingTarget,
   parseMeshtasticChannelIndex,
   parseMeshtasticNodeNum,
 } from "./normalize.js";
 import { getMeshtasticRuntime } from "./runtime.js";
-import type { CoreConfig } from "./types.js";
+import { assertAirtimeBudget } from "./airtime.js";
+import { effectiveSendRateLimitConfig, resolveAccountAirtime } from "./airtime-limits.js";
+import { meshtasticPacketMs } from "./lora-radio.js";
+import { resolveChunkLimitBytes } from "./chunk-limit.js";
+import { assertSendRateLimit } from "./rate-limit.js";
+import {
+  enforceMeshtasticSessionSendRateLimit,
+  resolveSessionSendRateLimitConfig,
+} from "./session-rate-limit.js";
+import type { CoreConfig, MeshtasticAccountConfig } from "./types.js";
 
 type SendMeshtasticOptions = {
   cfg: CoreConfig;
   accountId?: string;
+  /** Trusted producing session supplied by the host/delivery path (2026.11.3+). */
+  sessionKey?: string;
   replyTo?: string;
   target?: string;
   deviceHandle?: MeshtasticDeviceHandle;
@@ -36,7 +59,7 @@ type SendMeshtasticResult = {
   receipt: MessageReceipt;
 };
 
-const DEFAULT_CHUNK_LIMIT = 200;
+/** Default chunk size in UTF-8 BYTES (was: code points before issue #17). */
 const DEFAULT_SEND_ACK_WAIT_MS = 5_000;
 
 type MeshtasticQueueSnapshotItem = {
@@ -49,6 +72,41 @@ type MeshtasticSendDevice = MeshtasticDeviceHandle["device"] & {
     getState?: () => MeshtasticQueueSnapshotItem[];
   };
 };
+
+/**
+ * Outbound log line — mirrors formatInboundLogLine in monitor.ts: target +
+ * char count, never the message body (privacy parity with the inbound
+ * line, issue #24). The count is of the TRIMMED text: chunkUtf8 trims
+ * before chunking and inbound trims before counting, so the logged count
+ * matches what actually airs.
+ */
+export function formatOutboundLogLine(params: {
+  accountId: string;
+  target: string;
+  messageId: string;
+  text: string;
+  isGroup: boolean;
+}): string {
+  const kind = params.isGroup ? "group" : "dm";
+  return `[${params.accountId}] outbound ${kind} to ${params.target} id=${params.messageId} (${params.text.trim().length} chars)`;
+}
+
+/**
+ * Partial-send sibling of formatOutboundLogLine: a chunk send failed after
+ * earlier chunks of the same message already aired. Airtime was used, so
+ * the operator gets one audit line — target, kind, and how many of how many
+ * chunks aired; never the body, no messageId (the send did not complete).
+ */
+export function formatOutboundPartialLogLine(params: {
+  accountId: string;
+  target: string;
+  isGroup: boolean;
+  airedChunks: number;
+  totalChunks: number;
+}): string {
+  const kind = params.isGroup ? "group" : "dm";
+  return `[${params.accountId}] outbound ${kind} to ${params.target} PARTIAL (${params.airedChunks}/${params.totalChunks} chunks aired before failure)`;
+}
 
 function recordMeshtasticOutboundActivity(accountId: string): void {
   try {
@@ -64,19 +122,101 @@ function recordMeshtasticOutboundActivity(accountId: string): void {
   }
 }
 
-function chunkText(text: string, limit: number): string[] {
+// --- Outbound text chunking (issue #17) -------------------------------------
+//
+// The radio limit is in BYTES: the Data payload is at most 233 bytes
+// (DATA_PAYLOAD_LEN) and encrypted DMs lose another 12
+// (MESHTASTIC_PKC_OVERHEAD), so 221. The firmware refuses oversized packets
+// with Routing_Error.TOO_LARGE instead of truncating them, so every chunk
+// must fit the byte cap — the old code-point split let non-ASCII replies
+// produce packets the radio refused, silently dropping parts of the reply.
+
+const encoder = new TextEncoder();
+const utf8Bytes = (s: string): number => encoder.encode(s).length;
+
+export { MESHTASTIC_TEXT_PAYLOAD_LIMIT, resolveChunkLimitBytes } from "./chunk-limit.js";
+
+let cachedGraphemeSegmenter: Intl.Segmenter | undefined;
+let segmenterFallbackWarned = false;
+
+/**
+ * Grapheme cluster segmenter, or undefined when the runtime has no
+ * Intl.Segmenter — then the hard split falls back to code points (logged
+ * once) instead of crashing. Availability is re-checked per call so tests
+ * can stub it.
+ */
+function getGraphemeSegmenter(): Intl.Segmenter | undefined {
+  if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") {
+    if (!segmenterFallbackWarned) {
+      segmenterFallbackWarned = true;
+      console.warn(
+        "[meshtastic] Intl.Segmenter unavailable — chunk hard splits fall back to code points",
+      );
+    }
+    return undefined;
+  }
+  cachedGraphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  return cachedGraphemeSegmenter;
+}
+
+/**
+ * Chunk outbound text to a UTF-8 BYTE budget: whitespace boundaries
+ * preferred, hard splits only at grapheme cluster boundaries (never inside a
+ * combined character); a single grapheme larger than the limit falls back to
+ * code points. Validated against the shared Unicode corpus for every limit
+ * 40..221: no chunk over the limit, no content lost, no broken grapheme.
+ */
+export function chunkUtf8(text: string, limit: number): string[] {
   const trimmed = text.trim();
   if (!trimmed) {
     return [];
   }
-  const chars = Array.from(trimmed);
-  if (chars.length <= limit) {
+  if (utf8Bytes(trimmed) <= limit) {
     return [trimmed];
   }
   const chunks: string[] = [];
-  for (let cursor = 0; cursor < chars.length; cursor += limit) {
-    chunks.push(chars.slice(cursor, cursor + limit).join(""));
+  let current = "";
+  let currentBytes = 0;
+  const push = () => {
+    const part = current.trim();
+    if (part) {
+      chunks.push(part);
+    }
+    current = "";
+    currentBytes = 0;
+  };
+  const add = (unit: string, unitBytes: number) => {
+    if (currentBytes > 0 && currentBytes + unitBytes > limit) {
+      push();
+    }
+    current += unit;
+    currentBytes += unitBytes;
+  };
+  const segmenter = getGraphemeSegmenter();
+  for (const piece of trimmed.split(/(\s+)/)) {
+    const pieceBytes = utf8Bytes(piece);
+    if (pieceBytes <= limit) {
+      add(piece, pieceBytes);
+      continue;
+    }
+    if (segmenter) {
+      for (const { segment } of segmenter.segment(piece)) {
+        const segmentBytes = utf8Bytes(segment);
+        if (segmentBytes <= limit) {
+          add(segment, segmentBytes);
+        } else {
+          for (const codePoint of segment) {
+            add(codePoint, utf8Bytes(codePoint));
+          }
+        }
+      }
+    } else {
+      for (const codePoint of piece) {
+        add(codePoint, utf8Bytes(codePoint));
+      }
+    }
   }
+  push();
   return chunks;
 }
 
@@ -104,20 +244,140 @@ function resolveLatestQueuedPacketId(device: MeshtasticSendDevice): number | und
   }).id;
 }
 
+function generateFallbackTimestampId(): number {
+  // Keep ids positive and reasonably unique even when HTTP bridges never return ACK ids.
+  return Date.now();
+}
+
+function parseReplyPacketId(replyTo?: string): number | undefined {
+  if (!replyTo || !/^\d+$/.test(replyTo)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(replyTo, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+// @meshtastic/core rejects a queued packet with a plain {id, error} object —
+// never an Error — so a routing refusal (e.g. Routing_Error.TOO_LARGE for an
+// oversized part) would escape upstream as an opaque object. Convert it into
+// a named, visible failure instead (issue #17). Codes from meshtastic/protobufs
+// meshtastic/mesh.proto Routing.Error, checked at tag v2.8.3 (issue #91).
+export const ROUTING_ERROR_NAMES: Record<number, string> = {
+  0: "NONE",
+  1: "NO_ROUTE",
+  2: "GOT_NAK",
+  3: "TIMEOUT",
+  4: "NO_INTERFACE",
+  5: "MAX_RETRANSMIT",
+  6: "NO_CHANNEL",
+  7: "TOO_LARGE",
+  8: "NO_RESPONSE",
+  9: "DUTY_CYCLE_LIMIT",
+  32: "BAD_REQUEST",
+  33: "NOT_AUTHORIZED",
+  34: "PKI_FAILED",
+  35: "PKI_UNKNOWN_PUBKEY",
+  36: "ADMIN_BAD_SESSION_KEY",
+  37: "ADMIN_PUBLIC_KEY_UNAUTHORIZED",
+  38: "RATE_LIMIT_EXCEEDED",
+  39: "PKI_SEND_FAIL_PUBLIC_KEY",
+};
+
+/** Routing errors that mean "this DM could not be PKI-encrypted" (#91). */
+const PKI_REFUSAL_CODES = new Set([34, 35, 39]);
+
+type DmSendContext = {
+  accountId: string;
+  nodeNum: number;
+  recipientKey: DmRecipientKey;
+};
+
+function describeRecipientKey(key: DmRecipientKey): string {
+  if (!key.publicKey) {
+    return "no key known to the plugin";
+  }
+  return `${key.source} key fp=${meshtasticKeyFingerprint(key.publicKey)}`;
+}
+
+/**
+ * Log line for a DM the radio refused to PKI-encrypt. Target and key
+ * fingerprint only, never the body or the full key.
+ */
+export function formatPkiRefusalLogLine(params: {
+  accountId: string;
+  target: string;
+  errorName: string;
+  recipientKey: DmRecipientKey;
+}): string {
+  return (
+    `[${params.accountId}] meshtastic DM to ${params.target} refused by the radio: ` +
+    `Routing_Error.${params.errorName} (${describeRecipientKey(params.recipientKey)}); ` +
+    "nothing was sent under the channel key"
+  );
+}
+
+function describeRoutingError(error: unknown, dm?: DmSendContext): Error {
+  if (error && typeof error === "object" && "error" in error) {
+    const routing = error as { id?: unknown; error?: unknown };
+    const code = typeof routing.error === "number" ? routing.error : -1;
+    const name = ROUTING_ERROR_NAMES[code] ?? "code " + String(code);
+    if (dm && PKI_REFUSAL_CODES.has(code)) {
+      const target = formatMeshtasticNodeId(dm.nodeNum);
+      console.warn(
+        formatPkiRefusalLogLine({
+          accountId: dm.accountId,
+          target,
+          errorName: name,
+          recipientKey: dm.recipientKey,
+        }),
+      );
+      const reason = dm.recipientKey.publicKey
+        ? `the radio has no key for ${target} or its key differs from the bound ${dm.recipientKey.source} key`
+        : `the radio has no public key for ${target}`;
+      return new Error(
+        "Meshtastic DM not sent: the radio refused to encrypt it end to end (Routing_Error." +
+          name +
+          ", packet " +
+          String(routing.id ?? "?") +
+          "): " +
+          reason +
+          ". DMs are never sent under the shared channel key. The node must be on firmware 2.5 or newer " +
+          "and its NodeInfo must have reached the gateway radio; after a confirmed key change, re-pin it " +
+          "(channels.meshtastic.pkiRepin).",
+      );
+    }
+    return new Error(
+      "Meshtastic send refused by the radio: Routing_Error." +
+        name +
+        " (packet " +
+        String(routing.id ?? "?") +
+        ") — the part was not sent",
+    );
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 async function waitForMeshtasticSend(params: {
   send: Promise<number>;
   device: MeshtasticSendDevice;
   timeoutMs?: number;
+  dm?: DmSendContext;
+  /** Known id of this packet (DM path): returned on ACK timeout instead of the newest queued id. */
+  packetId?: number;
 }): Promise<number> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const queuedPacketId = resolveLatestQueuedPacketId(params.device);
+  const queuedPacketId = params.packetId ?? resolveLatestQueuedPacketId(params.device);
 
   try {
     return await Promise.race([
-      params.send,
+      params.send.catch((error: unknown) => {
+        throw describeRoutingError(error, params.dm);
+      }),
       new Promise<number>((resolve) => {
         timer = setTimeout(() => {
-          resolve(resolveLatestQueuedPacketId(params.device) ?? queuedPacketId ?? 0);
+          resolve(
+            params.packetId ?? resolveLatestQueuedPacketId(params.device) ?? queuedPacketId ?? 0,
+          );
         }, params.timeoutMs ?? DEFAULT_SEND_ACK_WAIT_MS);
       }),
     ]);
@@ -129,14 +389,33 @@ async function waitForMeshtasticSend(params: {
   }
 }
 
-async function sendTextWithoutBlockingForAck(params: {
+/** Exported for tests; production callers go through sendMessageMeshtastic. */
+export async function sendTextWithoutBlockingForAck(params: {
   handle: MeshtasticDeviceHandle;
   text: string;
   destination: number | "broadcast";
   channel?: ReturnType<typeof resolveChannelNumber>;
   replyId?: number;
   ackWaitMs?: number;
+  /**
+   * Key binding for a DM (issue #91). Resolved once per message by
+   * sendMessageMeshtastic; when absent, the keybook is read here.
+   */
+  recipientKey?: DmRecipientKey;
 }): Promise<number> {
+  // Last-exit guard: a numeric destination must be a valid node number.
+  // @meshtastic/core writes the destination verbatim into the 32-bit
+  // MeshPacket.to field, so out-of-range values silently wrap (0x1FFFFFFFF
+  // becomes the broadcast address). "broadcast" is the channel-scoped form
+  // and stays gated upstream by groupTransmit.
+  if (typeof params.destination === "number" && !isValidMeshtasticNodeNum(params.destination)) {
+    throw new Error(
+      `Meshtastic send refused at the device exit: destination ${params.destination} is not a valid node number (1-4294967294).`,
+    );
+  }
+  if (typeof params.destination === "number") {
+    return await sendPkiDmPart({ ...params, destination: params.destination });
+  }
   rememberOutboundEcho(params.text);
   const send = params.handle.device.sendText(
     params.text,
@@ -145,11 +424,136 @@ async function sendTextWithoutBlockingForAck(params: {
     params.channel,
     params.replyId,
   );
-  return await waitForMeshtasticSend({
+  const packetId = await waitForMeshtasticSend({
     send,
     device: params.handle.device as MeshtasticSendDevice,
     timeoutMs: params.ackWaitMs,
   });
+  recordSentPacket(params.handle.accountId, packetId);
+  return packetId;
+}
+
+const unknownFirmwareLogged = new WeakSet<object>();
+
+/**
+ * Radios before 2.5 drop the unknown pki_encrypted field and would encrypt
+ * with the channel key: refuse rather than send. An unknown version is not
+ * refused (DeviceMetadata may never arrive on some transports); it is logged
+ * once per connection.
+ */
+export function assertGatewayFirmwareSendsPkiDms(
+  handle: Pick<MeshtasticDeviceHandle, "accountId" | "firmwareVersion">,
+  nodeNum: number,
+): void {
+  const version = handle.firmwareVersion;
+  if (isFirmwareWithoutPki(version)) {
+    console.warn(
+      `[${handle.accountId}] meshtastic DM to ${formatMeshtasticNodeId(nodeNum)} refused: ` +
+        `gateway radio firmware ${String(version)} has no PKI (2.5 or newer needed); ` +
+        "nothing was sent under the channel key",
+    );
+    throw new Error(
+      `Meshtastic DM not sent: the gateway radio runs firmware ${String(version)}, which cannot encrypt DMs end to end (needs 2.5 or newer). ` +
+        "DMs are never sent under the shared channel key. Update the radio firmware.",
+    );
+  }
+  if (parseFirmwareMajorMinor(version) === null && !unknownFirmwareLogged.has(handle)) {
+    unknownFirmwareLogged.add(handle);
+    // console.log: gateway-visible info line, like the outbound line.
+    console.log(
+      `[${handle.accountId}] meshtastic: gateway radio firmware version unknown` +
+        (version ? ` ("${version}")` : "") +
+        "; DMs are sent with PKI requested, which radios before 2.5 ignore",
+    );
+  }
+}
+
+/**
+ * Every DM part goes out as a hand-built MeshPacket with pki_encrypted set
+ * and, when one is known, the recipient key bound (issue #91). The radio
+ * then refuses (PKI_FAILED / PKI_SEND_FAIL_PUBLIC_KEY) instead of falling
+ * back to the channel key, and refuses when its key differs from the bound
+ * one. There is no sendText fallback for DMs.
+ */
+async function sendPkiDmPart(params: {
+  handle: MeshtasticDeviceHandle;
+  text: string;
+  destination: number;
+  replyId?: number;
+  ackWaitMs?: number;
+  recipientKey?: DmRecipientKey;
+}): Promise<number> {
+  const { handle } = params;
+  // Last-exit copy of the gate; sendMessageMeshtastic already ran it before
+  // charging any budget when a handle existed.
+  assertGatewayFirmwareSendsPkiDms(handle, params.destination);
+  const recipientKey =
+    params.recipientKey ?? resolveDmRecipientKey(handle.accountId, params.destination);
+  const id = generatePkiDmPacketId();
+  const toRadio = encodePkiDmToRadio({
+    id,
+    to: params.destination,
+    from: handle.myNodeNum,
+    payload: encoder.encode(params.text),
+    replyId: params.replyId,
+    publicKey: recipientKey.publicKey,
+  });
+  rememberOutboundEcho(params.text);
+  const send = handle.device.sendRaw(toRadio, id);
+  const packetId = await waitForMeshtasticSend({
+    send,
+    device: handle.device as MeshtasticSendDevice,
+    timeoutMs: params.ackWaitMs,
+    dm: { accountId: handle.accountId, nodeNum: params.destination, recipientKey },
+    packetId: id,
+  });
+  recordSentPacket(handle.accountId, packetId);
+  return packetId;
+}
+
+function prefixBytesForChunkCount(count: number): number {
+  // Worst-case prefix is "[N/N] "; index <= count, so it is never wider.
+  return utf8Bytes(`[${count}/${count}] `);
+}
+
+/**
+ * Chunk text and prepend "[n/N] " to each chunk when numbering is enabled
+ * (port of openclaw-meshcore). The prefix is budgeted inside the byte limit,
+ * and a single-chunk message is never prefixed.
+ * Exported for tests; production callers go through chunkMeshtasticOutboundText.
+ */
+export function chunkUtf8WithNumbering(
+  text: string,
+  limit: number,
+  numberingEnabled: boolean,
+): string[] {
+  let chunks = chunkUtf8(text, limit);
+  if (!numberingEnabled || chunks.length <= 1) {
+    return chunks;
+  }
+  // The prefix width depends on the final count. Re-chunk with the reduced
+  // limit until the count is stable; the worst-case prefix then fits every
+  // chunk. The count only grows, and is bounded by the text length.
+  while (true) {
+    const count = chunks.length;
+    const resized = chunkUtf8(text, Math.max(1, limit - prefixBytesForChunkCount(count)));
+    if (resized.length === count) {
+      return resized.map((chunk, index) => `[${index + 1}/${count}] ${chunk}`);
+    }
+    chunks = resized;
+  }
+}
+
+/** Single source of truth for final outbound packet accounting and the radio send path. */
+export function chunkMeshtasticOutboundText(
+  text: string,
+  config: Pick<MeshtasticAccountConfig, "textChunkLimit" | "chunkNumbering">,
+): string[] {
+  return chunkUtf8WithNumbering(
+    text,
+    resolveChunkLimitBytes(config.textChunkLimit),
+    config.chunkNumbering === true,
+  );
 }
 
 export async function sendMessageMeshtastic(
@@ -157,7 +561,14 @@ export async function sendMessageMeshtastic(
   text: string,
   opts: SendMeshtasticOptions,
 ): Promise<SendMeshtasticResult> {
-  const cfg = requireRuntimeConfig(opts.cfg, "Meshtastic send") as CoreConfig;
+  // Same check as the deprecated SDK helper requireRuntimeConfig
+  // (openclaw/plugin-sdk/plugin-config-runtime, removal after 2026-12-01).
+  if (!opts.cfg) {
+    throw new Error(
+      "Meshtastic send requires a resolved runtime config. Load and resolve config at the command or gateway boundary, then pass cfg through the runtime path.",
+    );
+  }
+  const cfg: CoreConfig = opts.cfg;
   const account = resolveMeshtasticAccount({
     cfg,
     accountId: opts.accountId,
@@ -171,12 +582,110 @@ export async function sendMessageMeshtastic(
     );
   }
 
+  // Reserved broadcast addresses are refused unconditionally: the reserved
+  // broadcast node number reaches every node in range regardless of channel
+  // scoping, and no config flag (groupTransmit included) lifts this refusal
+  // (LoRa airtime rule). The raw-input check runs first so broadcast aliases
+  // like ^all get this clear reason instead of a generic invalid-target error.
+  if (
+    isReservedMeshtasticBroadcastTarget(to) ||
+    isReservedMeshtasticBroadcastTarget(opts?.target ?? "")
+  ) {
+    throw new Error(
+      `Meshtastic broadcast sends are refused: "${to}" resolves to the reserved broadcast address, which reaches every node in range (LoRa airtime rule). ` +
+        "Direct node messages always work; channel sends require channels.meshtastic.groupTransmit=true.",
+    );
+  }
   const target = resolveTarget(to, opts);
-  const chunkLimit = account.config.textChunkLimit ?? DEFAULT_CHUNK_LIMIT;
-  const chunks = chunkText(text, chunkLimit);
+  // Defense in depth: the normalized target must never be the reserved
+  // broadcast node number either (all accepted forms are already refused
+  // above; this pins the invariant at the boundary).
+  if (parseMeshtasticNodeNum(target) === MESHTASTIC_BROADCAST_NODE_NUM) {
+    throw new Error(
+      `Meshtastic broadcast sends are refused: ${target} is the reserved broadcast address, which reaches every node in range (LoRa airtime rule). ` +
+        "Direct node messages always work; channel sends require channels.meshtastic.groupTransmit=true.",
+    );
+  }
+  if (isMeshtasticGroupTarget(target) && account.config.groupTransmit !== true) {
+    // One log line per refusal (issue #21): the throw alone is silent in
+    // host logs when the caller swallows it.
+    console.warn(
+      `[${account.accountId}] meshtastic group send refused (groupTransmit disabled): ${target} — receive-only (LoRa airtime rule).`,
+    );
+    throw new Error(
+      `Meshtastic group sends are disabled by default: ${target} is receive-only (LoRa airtime rule). ` +
+        "Set channels.meshtastic.groupTransmit=true to opt in to group transmission.",
+    );
+  }
+  // DM node numbers are validated before chunking, before both flood guards
+  // and before any device connection: a target that can never be sent must
+  // not consume session/account budget or open the radio (aligned with the
+  // meshcore resolve-before-charge order). Group targets carry no node
+  // number; the DM-branch check below stays as the final invariant.
+  let recipientKey: DmRecipientKey | undefined;
+  if (!isMeshtasticGroupTarget(target)) {
+    const nodeNum = parseMeshtasticNodeNum(target);
+    if (nodeNum === undefined || !isValidMeshtasticNodeNum(nodeNum)) {
+      throw new Error(
+        `Invalid Meshtastic node target: ${target} (valid node numbers are 1-4294967294; the reserved broadcast address and out-of-range values are refused — LoRa airtime rule)`,
+      );
+    }
+    // Key binding for the PKI DM (issue #91), resolved once per message and
+    // before the flood guards: an unusable key-bound entry refuses here
+    // without charging any budget.
+    recipientKey = resolveDmRecipientKey(
+      account.accountId,
+      nodeNum,
+      account.config.pkiManuallyVerified,
+    );
+    // Firmware gate before the flood guards too, when a connection already
+    // exists: a DM refused locally for old firmware costs no budget. A fresh
+    // connection is checked at the device exit (sendPkiDmPart).
+    const existingHandle = opts.deviceHandle ?? getMeshtasticDevice(account.accountId);
+    if (existingHandle) {
+      assertGatewayFirmwareSendsPkiDms(existingHandle, nodeNum);
+    }
+  }
+  const chunks = chunkMeshtasticOutboundText(text, account.config);
   if (chunks.length === 0) {
     throw new Error("Message must be non-empty for Meshtastic sends");
   }
+
+  // Use the normalized target for class accounting, including prefixed aliases.
+  enforceMeshtasticSessionSendRateLimit({
+    accountId: account.accountId,
+    sessionKey: opts.sessionKey,
+    kind: isMeshtasticGroupTarget(target) ? "group" : "dm",
+    packets: chunks.length,
+    bytes: utf8Bytes(text.trim()),
+    config: resolveSessionSendRateLimitConfig(
+      account.config.sessionSendRateLimit as Record<string, unknown> | undefined,
+    ),
+  });
+
+  // Flood guards: refuse the whole message (never partially aired) when the
+  // account's packet limit or its airtime budget is exhausted. The packet
+  // check runs first: a refusal there charges no airtime, and a later airtime
+  // refusal only costs packet slots (conservative, never the other way).
+  const airtime = resolveAccountAirtime(account.accountId, account.config.airtimeBudget);
+  assertSendRateLimit({
+    accountId: account.accountId,
+    packets: chunks.length,
+    config: effectiveSendRateLimitConfig({
+      sendRateLimit: account.config.sendRateLimit,
+      airtime,
+      chunkLimitBytes: resolveChunkLimitBytes(account.config.textChunkLimit),
+    }),
+    kind: isMeshtasticGroupTarget(target) ? "group" : "dm",
+  });
+  assertAirtimeBudget({
+    accountId: account.accountId,
+    packetMs: chunks.map((chunk) => meshtasticPacketMs(utf8Bytes(chunk), airtime.radio)),
+    budget: airtime.budget,
+    channelLabel: "Meshtastic",
+    configPath: "channels.meshtastic.airtimeBudget",
+    log: (line) => console.warn(`[${account.accountId}] meshtastic ${line}`),
+  });
 
   const handle =
     opts.deviceHandle ??
@@ -191,42 +700,80 @@ export async function sendMessageMeshtastic(
       baudRate: account.baudRate,
     }));
 
-  const replyId = opts.replyTo ? Number.parseInt(opts.replyTo, 10) : undefined;
-  const parsedReplyId = Number.isFinite(replyId) ? replyId : undefined;
+  const parsedReplyId = parseReplyPacketId(opts.replyTo);
 
   let lastPacketId = 0;
-  if (isMeshtasticGroupTarget(target)) {
-    const channelIndex = parseMeshtasticChannelIndex(target) ?? 0;
-    const channel = resolveChannelNumber(channelIndex);
-    for (const chunk of chunks) {
-      lastPacketId = await sendTextWithoutBlockingForAck({
-        handle,
-        text: chunk,
-        destination: "broadcast",
-        channel,
-        replyId: parsedReplyId,
-        ackWaitMs: opts.ackWaitMs,
-      });
+  let airedChunks = 0;
+  try {
+    if (isMeshtasticGroupTarget(target)) {
+      const channelIndex = parseMeshtasticChannelIndex(target) ?? 0;
+      const channel = resolveChannelNumber(channelIndex);
+      for (const chunk of chunks) {
+        lastPacketId = await sendTextWithoutBlockingForAck({
+          handle,
+          text: chunk,
+          destination: "broadcast",
+          channel,
+          replyId: parsedReplyId,
+          ackWaitMs: opts.ackWaitMs,
+        });
+        airedChunks += 1;
+      }
+    } else {
+      const nodeNum = parseMeshtasticNodeNum(target);
+      if (nodeNum === undefined || !isValidMeshtasticNodeNum(nodeNum)) {
+        throw new Error(
+          `Invalid Meshtastic node target: ${target} (valid node numbers are 1-4294967294; the reserved broadcast address and out-of-range values are refused — LoRa airtime rule)`,
+        );
+      }
+      for (const chunk of chunks) {
+        lastPacketId = await sendTextWithoutBlockingForAck({
+          handle,
+          text: chunk,
+          destination: nodeNum,
+          replyId: parsedReplyId,
+          ackWaitMs: opts.ackWaitMs,
+          recipientKey,
+        });
+        airedChunks += 1;
+      }
     }
-  } else {
-    const nodeNum = parseMeshtasticNodeNum(target);
-    if (nodeNum === undefined) {
-      throw new Error(`Invalid Meshtastic node target: ${target}`);
+  } catch (err) {
+    // Airtime was already used when a mid-message chunk fails: leave one
+    // INFO audit line before rethrowing (issue #24). Zero-aired failures —
+    // first-chunk errors and every refusal above, which throw before the
+    // loop — stay log-free.
+    if (airedChunks > 0) {
+      console.log(
+        formatOutboundPartialLogLine({
+          accountId: account.accountId,
+          target,
+          isGroup: isMeshtasticGroupTarget(target),
+          airedChunks,
+          totalChunks: chunks.length,
+        }),
+      );
     }
-    for (const chunk of chunks) {
-      lastPacketId = await sendTextWithoutBlockingForAck({
-        handle,
-        text: chunk,
-        destination: nodeNum,
-        replyId: parsedReplyId,
-        ackWaitMs: opts.ackWaitMs,
-      });
-    }
+    throw err;
   }
 
   recordMeshtasticOutboundActivity(account.accountId);
 
-  const messageId = String(lastPacketId);
+  const messageId =
+    lastPacketId > 0 ? String(lastPacketId) : `fallback:${generateFallbackTimestampId()}`;
+  // console.log, not logger.info: the plugin child logger's info lines never
+  // reach gateway.log (same reason as the inbound line in monitor.ts).
+  // Outbound sends are airtime evidence and must be auditable; the message
+  // body is never logged (issue #24).
+  console.log(
+    formatOutboundLogLine({
+      accountId: account.accountId,
+      target,
+      messageId,
+      text,
+      isGroup: isMeshtasticGroupTarget(target),
+    }),
+  );
   return {
     messageId,
     target,

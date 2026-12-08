@@ -1,10 +1,10 @@
 {
-  "name": "openclaw-meshtastic",
-  "version": "2026.5.30",
-  "description": "OpenClaw Meshtastic channel plugin via official protobuf transports (HTTP, TCP, serial)",
+  "name": "@fintlp/openclaw-meshtastic",
+  "version": "2026.12.3",
+  "description": "An AI agent on your Meshtastic mesh — OpenClaw channel plugin over the official protobuf stack (TCP, HTTP, serial), fully local, no MQTT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/skrashevich/openclaw-meshtastic.git"
+    "url": "git+https://github.com/fintlp/openclaw-meshtastic.git"
   },
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,9 @@
     "openclaw.plugin.json",
     "npm-shrinkwrap.json",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "assets/icon.png",
+    "bundled-skills/**"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -27,23 +29,27 @@
     "@meshtastic/transport-http": "0.2.5",
     "@meshtastic/transport-node": "0.0.2",
     "@meshtastic/transport-node-serial": "0.0.2",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@bufbuild/protobuf": "2.8.0",
     "@types/node": "^25.9.1",
-    "openclaw": "2026.5.26",
+    "openclaw": "2026.12.3",
     "tsdown": "0.22.0",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
     "vitest": "4.1.7"
   },
   "peerDependencies": {
-    "openclaw": ">=2026.5.26"
+    "openclaw": ">=2026.10.5"
   },
   "peerDependenciesMeta": {
     "openclaw": {
       "optional": true
     }
+  },
+  "overrides": {
+    "@serialport/bindings-cpp": "13.0.1"
   },
   "openclaw": {
     "extensions": [
@@ -56,34 +62,118 @@
       "selectionLabel": "Meshtastic (HTTP / TCP / Serial)",
       "docsPath": "/channels/meshtastic",
       "docsLabel": "meshtastic",
+      "configuredState": {
+        "env": {
+          "allOf": [
+            "MESHTASTIC_HOST"
+          ]
+        }
+      },
       "blurb": "LoRa mesh messaging via Meshtastic protobuf (HTTP, TCP, or USB serial).",
       "order": 68,
       "quickstartAllowFrom": true,
-      "cliAddOptions": [
-        {
-          "flags": "--host <host>",
-          "description": "Meshtastic node host or IP (optionally host:port)"
-        },
-        {
-          "flags": "--tls",
-          "description": "Use HTTPS for the Meshtastic HTTP API"
-        }
-      ]
+      "setup": {
+        "fields": [
+          {
+            "key": "transport",
+            "kind": "string",
+            "cli": {
+              "flags": "--transport <mode>",
+              "description": "tcp (port 4403, recommended), http (port 80), or serial"
+            }
+          },
+          {
+            "key": "host",
+            "kind": "string",
+            "cli": {
+              "flags": "--host <host>",
+              "description": "Meshtastic node host or IP (optionally host:port)"
+            }
+          },
+          {
+            "key": "tls",
+            "kind": "boolean",
+            "cli": {
+              "flags": "--tls",
+              "description": "Use HTTPS for the Meshtastic HTTP API"
+            }
+          },
+          {
+            "key": "serialPath",
+            "kind": "string",
+            "cli": {
+              "flags": "--serial-path <path>",
+              "description": "Serial device path for transport=serial"
+            }
+          },
+          {
+            "key": "baudRate",
+            "kind": "string",
+            "cli": {
+              "flags": "--baud-rate <n>",
+              "description": "Serial baud rate (default 115200)"
+            }
+          },
+          {
+            "key": "dmPolicy",
+            "kind": "string",
+            "cli": {
+              "flags": "--dm-policy <policy>",
+              "description": "pairing (default), allowlist, open, or disabled"
+            }
+          },
+          {
+            "key": "groupTransmit",
+            "kind": "boolean",
+            "cli": {
+              "flags": "--group-transmit",
+              "description": "Opt in to channel/broadcast transmission (off by default — airtime rule)"
+            }
+          },
+          {
+            "key": "useEnv",
+            "kind": "boolean",
+            "cli": {
+              "flags": "--use-env",
+              "description": "Take the node from MESHTASTIC_HOST or MESHTASTIC_SERIAL in the gateway environment",
+              "defaultValue": false
+            }
+          }
+        ]
+      }
     },
     "install": {
-      "npmSpec": "openclaw-meshtastic",
-      "defaultChoice": "npm",
-      "minHostVersion": ">=2026.4.10"
+      "npmSpec": "@fintlp/openclaw-meshtastic",
+      "defaultChoice": "clawhub",
+      "minHostVersion": ">=2026.10.5",
+      "clawhubSpec": "@fintlp/openclaw-meshtastic"
     },
     "compat": {
-      "pluginApi": ">=2026.5.26"
+      "pluginApi": ">=2026.10.5"
     },
     "build": {
-      "openclawVersion": "2026.5.26"
+      "openclawVersion": "2026.12.3"
     },
     "release": {
       "publishToClawHub": true,
-      "publishToNpm": true
-    }
-  }
+      "publishToNpm": false
+    },
+    "runtimeExtensions": [
+      "./dist/index.js"
+    ],
+    "runtimeSetupEntry": "./dist/setup-entry.js"
+  },
+  "homepage": "https://github.com/fintlp/openclaw-meshtastic#readme",
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "meshtastic",
+    "lora",
+    "mesh",
+    "mesh-network",
+    "radio",
+    "off-grid",
+    "chat",
+    "channel-plugin"
+  ]
 }

@@ -7,6 +7,8 @@ import {
 
 describe("meshtastic transport helpers", () => {
   it("normalizes transport names", () => {
+    expect(normalizeMeshtasticTransport("http")).toBe("http");
+    expect(normalizeMeshtasticTransport("HTTP")).toBe("http");
     expect(normalizeMeshtasticTransport("TCP")).toBe("tcp");
     expect(normalizeMeshtasticTransport("serial")).toBe("serial");
     expect(normalizeMeshtasticTransport(undefined)).toBe("tcp");
@@ -14,7 +16,9 @@ describe("meshtastic transport helpers", () => {
   });
 
   it("picks default ports per transport", () => {
-    expect(defaultPortForTransport("http")).toBe(4433);
+    expect(defaultPortForTransport("http")).toBe(80);
+    expect(defaultPortForTransport("http", true)).toBe(443);
+    expect(defaultPortForTransport("tcp", true)).toBe(4403);
     expect(defaultPortForTransport("tcp")).toBe(4403);
   });
 
